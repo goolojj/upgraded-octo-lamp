@@ -1,0 +1,152 @@
+name: Build Xevra 2.0 (Fabric 1.21.11)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate or extract Xevra 2.0 project
+        id: locate
+        run: |
+          set -e
+          ZIP_FILE=$(find . -maxdepth 2 -iname "*xevra*2*.zip" | sort -V | tail -n 1 || true)
+          if [ -z "$ZIP_FILE" ] && [ ! -f gradle.properties ]; then
+            ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | sort -V | tail -n 1 || true)
+          fi
+
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting Xevra 2.0 archive: $ZIP_FILE"
+            rm -rf _extracted
+            unzip -o "$ZIP_FILE" -d _extracted
+            PROP_PATH=$(find _extracted -maxdepth 3 -name "gradle.properties" | head -n 1 || true)
+          else
+            PROP_PATH=$(find . -maxdepth 3 -name "gradle.properties" | head -n 1 || true)
+          fi
+
+          if [ -z "$PROP_PATH" ]; then
+            echo "::error::gradle.properties not found! Upload xevra-2.0.zip to the repo root."
+            ls -la
+            exit 1
+          fi
+
+          PROJ_DIR=$(dirname "$PROP_PATH")
+          echo "Project directory detected: $PROJ_DIR"
+          echo "proj_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Resolve verified Fabric 1.21.11 versions & bypass Maven Central 403
+        working-directory: ${{ steps.locate.outputs.proj_dir }}
+        run: |
+          set -e
+          MC_VER="1.21.11"
+
+          LOADER=$(curl -fsSL --retry 3 "https://meta.fabricmc.net/v2/versions/loader/${MC_VER}" | jq -r '.[0].loader.version // empty' || true)
+          FAPI=$(curl -fsSL --retry 3 "https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml" \
+            | grep -oE "<version>[^<]*\+${MC_VER}</version>" \
+            | sed -E 's/<\/?version>//g' \
+            | tail -n 1 || true)
+          LOOM=$(curl -fsSL --retry 3 "https://maven.fabricmc.net/fabric-loom/fabric-loom.gradle.plugin/maven-metadata.xml" \
+            | grep -oE "<version>1\.14\.[0-9]+</version>" \
+            | sed -E 's/<\/?version>//g' \
+            | tail -n 1 || true)
+
+          if [ -z "$LOOM" ]; then
+            LOOM=$(curl -fsSL --retry 3 "https://maven.fabricmc.net/fabric-loom/fabric-loom.gradle.plugin/maven-metadata.xml" \
+              | grep -oE "<release>[^<]+</release>" \
+              | sed -E 's/<\/?release>//g' \
+              | head -n 1 || true)
+          fi
+
+          if [ -n "$LOADER" ]; then
+            sed -i "s/^loader_version=.*/loader_version=${LOADER}/" gradle.properties
+            echo "Verified Fabric Loader: $LOADER"
+          fi
+          if [ -n "$FAPI" ]; then
+            sed -i "s/^fabric_version=.*/fabric_version=${FAPI}/" gradle.properties
+            echo "Verified Fabric API: $FAPI"
+          fi
+          if [ -n "$LOOM" ]; then
+            sed -i "s|id 'fabric-loom' version '[^']*'|id 'fabric-loom' version '${LOOM}'|" build.gradle
+            echo "Verified Fabric Loom: $LOOM"
+          fi
+
+          # Bypass Maven Central 403 Forbidden via Google's official Maven Central GCS Mirror
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = 'https://maven-central.storage-download.googleapis.com/maven2'
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > mirror-init.gradle
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+          def mirrorUri = URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+
+          allprojects {
+              buildscript {
+                  repositories.all { repo ->
+                      if (repo instanceof MavenArtifactRepository && repo.url != null) {
+                          def u = repo.url.toString()
+                          if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                              repo.setUrl(mirrorUri)
+                          }
+                      }
+                  }
+              }
+              repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository && repo.url != null) {
+                      def u = repo.url.toString()
+                      if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                          repo.setUrl(mirrorUri)
+                      }
+                  }
+              }
+          }
+          EOF
+
+          echo "Verifying Google Maven Central Mirror..."
+          curl -fsI "https://maven-central.storage-download.googleapis.com/maven2/com/google/guava/guava/28.0-jre/guava-28.0-jre.pom" | head -n 1
+          cat gradle.properties
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+
+      - name: Build Xevra 2.0 JAR
+        working-directory: ${{ steps.locate.outputs.proj_dir }}
+        run: gradle build --no-daemon -I mirror-init.gradle
+
+      - name: Upload Xevra 2.0 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xevra-2.0.0-Fabric-1.21.11
+          path: |
+            ${{ steps.locate.outputs.proj_dir }}/build/libs/xevra-client-*.jar
+            !${{ steps.locate.outputs.proj_dir }}/build/libs/*-sources.jar
+          retention-days: 30
